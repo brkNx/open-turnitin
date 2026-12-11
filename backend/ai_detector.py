@@ -177,7 +177,8 @@ def predict_ensemble_prob(text: str) -> float:
     tmr_ok = _TMR_DETECTOR.ensure_loaded()
     hc3_ok = _HC3_DETECTOR.ensure_loaded()
     if tmr_ok and hc3_ok:
-        return 0.65 * _TMR_DETECTOR.predict_ai_prob(text) + 0.35 * _HC3_DETECTOR.predict_ai_prob(text)
+        # HC3 is outdated (near-zero on modern LLM text); it may only raise the score, never dilute TMR.
+        return max(_TMR_DETECTOR.predict_ai_prob(text), _HC3_DETECTOR.predict_ai_prob(text))
     if tmr_ok:
         return _TMR_DETECTOR.predict_ai_prob(text)
     if hc3_ok:
@@ -325,8 +326,8 @@ def analyze_ai_writing(text: str) -> dict[str, Any]:
         hc3_p = (sum(hc3_vals) / len(hc3_vals)) if hc3_vals else None
 
         if tmr_p is not None and hc3_p is not None:
-            neural_prob = 0.65 * tmr_p + 0.35 * hc3_p
-            combined = 0.58 * tmr_p + 0.30 * hc3_p + 0.12 * stylo_sig
+            neural_prob = max(tmr_p, hc3_p)
+            combined = 0.82 * neural_prob + 0.18 * stylo_sig
             tmr_all.append(tmr_p)
             hc3_all.append(hc3_p)
         elif tmr_p is not None:
