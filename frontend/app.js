@@ -140,7 +140,12 @@
 
     $("ai-score-val").textContent = `%${aiPct}`;
     $("ai-bar-fill").style.width = `${aiPct}%`;
-    $("ai-status-sub").textContent = ai.model_status === "onnx_tmr_loaded" ? "ONNX TMR + Stilometri" : "Stilometrik Yedek";
+    const statusLabels = {
+      onnx_dual_ensemble: "Dual ONNX Ensemble (TMR + HC3)",
+      onnx_tmr_loaded: "ONNX TMR + Stilometri",
+      onnx_hc3_loaded: "ONNX HC3 + Stilometri",
+    };
+    $("ai-status-sub").textContent = statusLabels[ai.model_status] || "Stilometrik Yedek";
 
     const simLevel = simPct < 15 ? "Düşük" : simPct < 35 ? "Orta" : "Yüksek";
     const aiLevel = aiPct < 20 ? "Ağırlıklı İnsan" : aiPct < 50 ? "Karma" : "Yüksek AI Sinyali";
@@ -214,9 +219,13 @@
     const m = ai.metrics || {};
     const flaggedCount = (ai.sentences || []).filter((s) => s.label === "ai").length;
     const mixedCount = (ai.sentences || []).filter((s) => s.label === "mixed").length;
+    const tmrRow = m.tmr_avg != null ? `<div class="metric-row"><span>TMR-RAID Ortalaması</span><strong>%${Math.round(m.tmr_avg * 100)}</strong></div>` : "";
+    const hc3Row = m.hc3_avg != null ? `<div class="metric-row"><span>ChatGPT-RoBERTa Ortalaması</span><strong>%${Math.round(m.hc3_avg * 100)}</strong></div>` : "";
     $("ai-metrics-box").innerHTML = `
       <div class="metric-row"><span>Dedektör Modeli</span><strong>${escapeHtml(ai.model_name || "")}</strong></div>
       <div class="metric-row"><span>Çalışma Modu</span><strong>${escapeHtml(ai.model_status || "")}</strong></div>
+      ${tmrRow}
+      ${hc3Row}
       <div class="metric-row"><span>AI İşaretli Cümle</span><strong>${flaggedCount}</strong></div>
       <div class="metric-row"><span>Şüpheli / Karışık Cümle</span><strong>${mixedCount}</strong></div>
       <div class="metric-row"><span>Cümle Ritim Değişkenliği (Burstiness)</span><strong>${m.burstiness ?? 0}</strong></div>

@@ -15,7 +15,7 @@ import onnxruntime as ort
 from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
 
-from backend.ai_detector import _DETECTOR, analyze_ai_writing
+from backend.ai_detector import analyze_ai_writing, is_ai_model_loaded, predict_ensemble_prob, warmup_ai_model
 from backend.parser import split_sentences, tokenize_with_offsets
 
 T5_MODEL_REPO = "Felladrin/onnx-chatgpt_paraphraser_on_T5_base"
@@ -356,11 +356,11 @@ def _humanize_with_t5_loop(text: str, strength: str, before_ai: dict[str, Any]) 
     sentences = split_sentences(cleaned_text)
     scored_sents = before_ai.get("sentences") or []
 
-    # Check both T5 and TMR availability
+    # Check both T5 and AI detector availability
     t5_ok = _T5_PARAPHRASER.ensure_loaded()
-    tmr_ok = _DETECTOR.ensure_loaded()
+    det_ok = warmup_ai_model()
 
-    if not t5_ok or not tmr_ok or not sentences or len(sentences) != len(scored_sents):
+    if not t5_ok or not det_ok or not sentences or len(sentences) != len(scored_sents):
         rewritten, changes = _humanize_offline(cleaned_text, strength)
         return {
             "humanized_text": rewritten,
@@ -401,8 +401,8 @@ def _humanize_with_t5_loop(text: str, strength: str, before_ai: dict[str, Any]) 
 
         def _score_cand(mid: str) -> float:
             block = " ".join(p for p in (prev_txt, mid, next_txt) if p)
-            sent_p = _DETECTOR.predict_ai_prob(mid)
-            ctx_p = _DETECTOR.predict_ai_prob(block) if block != mid else sent_p
+            sent_p = predict_ensemble_prob(mid)
+            ctx_p = predict_ensemble_prob(block) if block != mid else sent_p
             return 0.55 * sent_p + 0.45 * ctx_p
 
         base_prob = _score_cand(orig_sent)

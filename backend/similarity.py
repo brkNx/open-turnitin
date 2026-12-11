@@ -6,6 +6,7 @@ import asyncio
 import difflib
 import html
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -90,16 +91,26 @@ def _reconstruct_openalex_abstract(inv_idx: dict[str, list[int]] | None) -> str:
     return " ".join(pos_map.get(i, "") for i in range(max_pos + 1)).strip()
 
 
-async def _fetch_openalex(client: httpx.AsyncClient, phrases: list[str]) -> list[dict[str, Any]]:
+async def _fetch_openalex(
+    client: httpx.AsyncClient,
+    phrases: list[str],
+    sem: asyncio.Semaphore,
+) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
+    oa_urls: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
     async def _query_one(q: str) -> None:
         try:
-            r = await client.get(
-                "https://api.openalex.org/works",
-                params={"search": q, "per-page": 3, "select": "id,title,doi,abstract_inverted_index,primary_location"},
-            )
+            async with sem:
+                r = await client.get(
+                    "https://api.openalex.org/works",
+                    params={
+                        "search": q,
+                        "per-page": 3,
+                        "select": "id,title,doi,abstract_inverted_index,primary_location,open_access",
+                    },
+                )
             if r.status_code != 200:
                 return
             for work in r.json().get("results", []):
@@ -112,33 +123,61 @@ async def _fetch_openalex(client: httpx.AsyncClient, phrases: list[str]) -> list
                 if len(combined.split()) < 8:
                     continue
                 seen_ids.add(wid)
-                url = work.get("doi") or (work.get("primary_location") or {}).get("landing_page_url") or wid
-                sources.append(
-                    {
-                        "source_id": f"pub_oa_{len(sources)}",
-                        "title": title,
-                        "url": url,
-                        "category": "publications",
-                        "text": combined,
-                    }
-                )
+                oa_info = work.get("open_access") or {}
+                oa_url = oa_info.get("oa_url") or ""
+                url = work.get("doi") or (work.get("primary_location") or {}).get("landing_page_url") or oa_url or wid
+                entry = {
+                    "source_id": f"pub_oa_{len(sources)}",
+                    "title": title,
+                    "url": url,
+                    "category": "publications",
+                    "text": combined,
+                }
+                sources.append(entry)
+                if oa_url.startswith("http") and not oa_url.lower().endswith(".pdf"):
+                    oa_urls.append({"entry": entry, "oa_url": oa_url})
         except Exception:
             return
 
-    await asyncio.gather(*[_query_one(q) for q in phrases[:5]])
+    await asyncio.gather(*[_query_one(q) for q in phrases[:12]])
+
+    async def _enrich_oa(item: dict[str, Any]) -> None:
+        try:
+            async with sem:
+                r = await client.get(item["oa_url"], timeout=4.0)
+            if r.status_code != 200:
+                return
+            ctype = (r.headers.get("content-type") or "").lower()
+            if "html" not in ctype and "text" not in ctype:
+                return
+            raw_html = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", r.text[:150000])
+            stripped = html.unescape(_HTML_TAG_RE.sub(" ", raw_html))
+            stripped = re.sub(r"\s+", " ", stripped).strip()[:25000]
+            if len(stripped.split()) > len(item["entry"]["text"].split()):
+                item["entry"]["text"] = f"{item['entry']['title']}. {stripped}"
+        except Exception:
+            return
+
+    if oa_urls:
+        await asyncio.gather(*[_enrich_oa(item) for item in oa_urls[:4]])
     return sources
 
 
-async def _fetch_crossref(client: httpx.AsyncClient, phrases: list[str]) -> list[dict[str, Any]]:
+async def _fetch_crossref(
+    client: httpx.AsyncClient,
+    phrases: list[str],
+    sem: asyncio.Semaphore,
+) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
     seen: set[str] = set()
 
     async def _query_one(q: str) -> None:
         try:
-            r = await client.get(
-                "https://api.crossref.org/works",
-                params={"query.bibliographic": q, "rows": 3, "select": "DOI,title,abstract,URL"},
-            )
+            async with sem:
+                r = await client.get(
+                    "https://api.crossref.org/works",
+                    params={"query.bibliographic": q, "rows": 3, "select": "DOI,title,abstract,URL"},
+                )
             if r.status_code != 200:
                 return
             for item in r.json().get("message", {}).get("items", []):
@@ -165,7 +204,7 @@ async def _fetch_crossref(client: httpx.AsyncClient, phrases: list[str]) -> list
         except Exception:
             return
 
-    await asyncio.gather(*[_query_one(q) for q in phrases[:3]])
+    await asyncio.gather(*[_query_one(q) for q in phrases[:8]])
     return sources
 
 
@@ -173,6 +212,7 @@ async def _fetch_wikipedia(
     client: httpx.AsyncClient,
     phrases: list[str],
     lang: str,
+    sem: asyncio.Semaphore,
 ) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
     seen_titles: set[str] = set()
@@ -181,16 +221,17 @@ async def _fetch_wikipedia(
     async def _search_lang(wlang: str, q: str) -> None:
         api = f"https://{wlang}.wikipedia.org/w/api.php"
         try:
-            sr = await client.get(
-                api,
-                params={
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": q,
-                    "srlimit": 2,
-                    "format": "json",
-                },
-            )
+            async with sem:
+                sr = await client.get(
+                    api,
+                    params={
+                        "action": "query",
+                        "list": "search",
+                        "srsearch": q,
+                        "srlimit": 2,
+                        "format": "json",
+                    },
+                )
             if sr.status_code != 200:
                 return
             hits = sr.json().get("query", {}).get("search", [])
@@ -198,18 +239,19 @@ async def _fetch_wikipedia(
             if not titles:
                 return
             seen_titles.update(titles)
-            ex = await client.get(
-                api,
-                params={
-                    "action": "query",
-                    "prop": "extracts",
-                    "explaintext": 1,
-                    "exintro": 0,
-                    "exchars": 6000,
-                    "titles": "|".join(titles[:2]),
-                    "format": "json",
-                },
-            )
+            async with sem:
+                ex = await client.get(
+                    api,
+                    params={
+                        "action": "query",
+                        "prop": "extracts",
+                        "explaintext": 1,
+                        "exintro": 0,
+                        "exchars": 6000,
+                        "titles": "|".join(titles[:2]),
+                        "format": "json",
+                    },
+                )
             if ex.status_code != 200:
                 return
             pages = ex.json().get("query", {}).get("pages", {})
@@ -230,21 +272,26 @@ async def _fetch_wikipedia(
         except Exception:
             return
 
-    tasks = [_search_lang(wlang, q) for wlang in langs for q in phrases[:6]]
+    tasks = [_search_lang(wlang, q) for wlang in langs for q in phrases[:8]]
     await asyncio.gather(*tasks)
     return sources
 
 
-async def _fetch_semanticscholar(client: httpx.AsyncClient, phrases: list[str]) -> list[dict[str, Any]]:
+async def _fetch_semanticscholar(
+    client: httpx.AsyncClient,
+    phrases: list[str],
+    sem: asyncio.Semaphore,
+) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
     async def _query_one(q: str) -> None:
         try:
-            r = await client.get(
-                "https://api.semanticscholar.org/graph/v1/paper/search",
-                params={"query": q, "limit": 3, "fields": "paperId,title,abstract,url"},
-            )
+            async with sem:
+                r = await client.get(
+                    "https://api.semanticscholar.org/graph/v1/paper/search",
+                    params={"query": q, "limit": 3, "fields": "paperId,title,abstract,url"},
+                )
             if r.status_code != 200:
                 return
             for paper in r.json().get("data", []):
@@ -269,7 +316,50 @@ async def _fetch_semanticscholar(client: httpx.AsyncClient, phrases: list[str]) 
         except Exception:
             return
 
-    await asyncio.gather(*[_query_one(q) for q in phrases[:4]])
+    await asyncio.gather(*[_query_one(q) for q in phrases[:8]])
+    return sources
+
+
+async def _fetch_arxiv(
+    client: httpx.AsyncClient,
+    phrases: list[str],
+    sem: asyncio.Semaphore,
+) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    ns = "{http://www.w3.org/2005/Atom}"
+
+    async def _query_one(q: str) -> None:
+        try:
+            terms = " ".join(q.split()[:6])
+            async with sem:
+                r = await client.get(
+                    "https://export.arxiv.org/api/query",
+                    params={"search_query": f"all:{terms}", "start": 0, "max_results": 3},
+                )
+            if r.status_code != 200:
+                return
+            root = ET.fromstring(r.text)
+            for entry in root.findall(f"{ns}entry"):
+                aid = (entry.findtext(f"{ns}id") or "").strip()
+                title = re.sub(r"\s+", " ", (entry.findtext(f"{ns}title") or "")).strip()
+                summary = re.sub(r"\s+", " ", (entry.findtext(f"{ns}summary") or "")).strip()
+                if not aid or aid in seen_ids or len(summary.split()) < 10:
+                    continue
+                seen_ids.add(aid)
+                sources.append(
+                    {
+                        "source_id": f"pub_arxiv_{len(sources)}",
+                        "title": title or "arXiv Preprint",
+                        "url": aid,
+                        "category": "publications",
+                        "text": f"{title}. {summary}",
+                    }
+                )
+        except Exception:
+            return
+
+    await asyncio.gather(*[_query_one(q) for q in phrases[:6]])
     return sources
 
 
@@ -284,7 +374,11 @@ def _decode_ddg_url(href: str) -> str:
     return href
 
 
-async def _fetch_web_ddg(client: httpx.AsyncClient, phrases: list[str]) -> list[dict[str, Any]]:
+async def _fetch_web_ddg(
+    client: httpx.AsyncClient,
+    phrases: list[str],
+    sem: asyncio.Semaphore,
+) -> list[dict[str, Any]]:
     sources: list[dict[str, Any]] = []
     seen_urls: set[str] = set()
     link_re = re.compile(
@@ -298,11 +392,12 @@ async def _fetch_web_ddg(client: httpx.AsyncClient, phrases: list[str]) -> list[
 
     async def _query_one(q: str) -> None:
         try:
-            r = await client.post(
-                "https://html.duckduckgo.com/html/",
-                data={"q": f'"{q}"'},
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
+            async with sem:
+                r = await client.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": f'"{q}"'},
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
             if r.status_code != 200:
                 return
             body = r.text
@@ -332,12 +427,13 @@ async def _fetch_web_ddg(client: httpx.AsyncClient, phrases: list[str]) -> list[
         except Exception:
             return
 
-    await asyncio.gather(*[_query_one(q) for q in phrases[:6]])
+    await asyncio.gather(*[_query_one(q) for q in phrases[:10]])
 
-    # Fetch full prose for top web hits (up to 6 unique URLs) instead of relying solely on snippets
+    # Fetch full prose for top web hits (up to 10 unique URLs) instead of relying solely on snippets
     async def _enrich_page(src: dict[str, Any]) -> None:
         try:
-            r = await client.get(src["url"], timeout=4.0)
+            async with sem:
+                r = await client.get(src["url"], timeout=4.0)
             if r.status_code != 200:
                 return
             ctype = (r.headers.get("content-type") or "").lower()
@@ -353,7 +449,7 @@ async def _fetch_web_ddg(client: httpx.AsyncClient, phrases: list[str]) -> list[
             return
 
     if sources:
-        await asyncio.gather(*[_enrich_page(s) for s in sources[:6]])
+        await asyncio.gather(*[_enrich_page(s) for s in sources[:10]])
     return sources
 
 
@@ -543,22 +639,18 @@ async def analyze_similarity(
         headers = {
             "User-Agent": "OpenTurnitin/1.0 (+https://github.com/brkNx/open-turnitin)",
         }
-        sem = asyncio.Semaphore(6)
-
-        async def _guarded(coro: Any) -> Any:
-            async with sem:
-                return await coro
-
+        sem = asyncio.Semaphore(8)
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             tasks = []
             if check_academic:
                 wiki_lang = _detect_wiki_lang(text)
-                tasks.append(_guarded(_fetch_openalex(client, phrases)))
-                tasks.append(_guarded(_fetch_wikipedia(client, phrases, wiki_lang)))
-                tasks.append(_guarded(_fetch_crossref(client, phrases)))
-                tasks.append(_guarded(_fetch_semanticscholar(client, phrases)))
+                tasks.append(_fetch_openalex(client, phrases, sem))
+                tasks.append(_fetch_wikipedia(client, phrases, wiki_lang, sem))
+                tasks.append(_fetch_crossref(client, phrases, sem))
+                tasks.append(_fetch_semanticscholar(client, phrases, sem))
+                tasks.append(_fetch_arxiv(client, phrases, sem))
             if check_web:
-                tasks.append(_guarded(_fetch_web_ddg(client, phrases)))
+                tasks.append(_fetch_web_ddg(client, phrases, sem))
             batches = await asyncio.gather(*tasks, return_exceptions=True)
             for batch in batches:
                 if isinstance(batch, list):

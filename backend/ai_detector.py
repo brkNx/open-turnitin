@@ -1,4 +1,4 @@
-"""Hybrid AI writing detector: ONNX RoBERTa (TMR) + stylometry + integrity bypass flags."""
+"""Hybrid AI writing detector: Dual-ONNX RoBERTa ensemble (TMR + ChatGPT-RoBERTa) + stylometry + integrity bypass flags."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ from tokenizers import Tokenizer
 
 from backend.parser import split_sentences, tokenize_with_offsets
 
-MODEL_REPO = "onnx-community/tmr-ai-text-detector-ONNX"
+TMR_MODEL_REPO = "onnx-community/tmr-ai-text-detector-ONNX"
+HC3_MODEL_REPO = "onnx-community/chatgpt-detector-roberta-ONNX"
+MODEL_REPO = "TMR-RAID + ChatGPT-RoBERTa (Dual ONNX)"
 MODEL_FILENAME = "onnx/model_quantized.onnx"
 TOKENIZER_FILENAME = "tokenizer.json"
 
@@ -81,10 +83,20 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
     return exp / np.sum(exp, axis=-1, keepdims=True)
 
 
-class TMRDetector:
-    """Lazy-loaded ONNX runtime wrapper for TMR RoBERTa AI text detector."""
+class ONNXRoBERTaDetector:
+    """Lazy-loaded ONNX runtime wrapper for RoBERTa-based AI text detectors."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        repo_id: str,
+        model_filename: str = MODEL_FILENAME,
+        tokenizer_filename: str = TOKENIZER_FILENAME,
+        ai_label_index: int = 1,
+    ) -> None:
+        self.repo_id = repo_id
+        self.model_filename = model_filename
+        self.tokenizer_filename = tokenizer_filename
+        self.ai_label_index = ai_label_index
         self._lock = threading.Lock()
         self._session: ort.InferenceSession | None = None
         self._tokenizer: Tokenizer | None = None
@@ -111,8 +123,8 @@ class TMRDetector:
                 return True
             self._attempted = True
             try:
-                tok_path = hf_hub_download(repo_id=MODEL_REPO, filename=TOKENIZER_FILENAME)
-                model_path = hf_hub_download(repo_id=MODEL_REPO, filename=MODEL_FILENAME)
+                tok_path = hf_hub_download(repo_id=self.repo_id, filename=self.tokenizer_filename)
+                model_path = hf_hub_download(repo_id=self.repo_id, filename=self.model_filename)
                 tokenizer = Tokenizer.from_file(tok_path)
                 tokenizer.enable_truncation(max_length=512)
                 session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
@@ -142,19 +154,35 @@ class TMRDetector:
 
         logits = self._session.run(None, feeds)[0]
         probs = _softmax(logits)
-        # Verified config.json: id2label {"0": "human", "1": "ai"}
-        return float(probs[0][1])
+        return float(probs[0][self.ai_label_index])
 
 
-_DETECTOR = TMRDetector()
+_TMR_DETECTOR = ONNXRoBERTaDetector(TMR_MODEL_REPO, MODEL_FILENAME, TOKENIZER_FILENAME, ai_label_index=1)
+_HC3_DETECTOR = ONNXRoBERTaDetector(HC3_MODEL_REPO, MODEL_FILENAME, TOKENIZER_FILENAME, ai_label_index=1)
+_DETECTOR = _TMR_DETECTOR
 
 
 def is_ai_model_loaded() -> bool:
-    return _DETECTOR.is_loaded
+    return _TMR_DETECTOR.is_loaded or _HC3_DETECTOR.is_loaded
 
 
 def warmup_ai_model() -> bool:
-    return _DETECTOR.ensure_loaded()
+    tmr_ok = _TMR_DETECTOR.ensure_loaded()
+    hc3_ok = _HC3_DETECTOR.ensure_loaded()
+    return tmr_ok or hc3_ok
+
+
+def predict_ensemble_prob(text: str) -> float:
+    """Predict blended AI probability using both ONNX detectors when available."""
+    tmr_ok = _TMR_DETECTOR.ensure_loaded()
+    hc3_ok = _HC3_DETECTOR.ensure_loaded()
+    if tmr_ok and hc3_ok:
+        return 0.65 * _TMR_DETECTOR.predict_ai_prob(text) + 0.35 * _HC3_DETECTOR.predict_ai_prob(text)
+    if tmr_ok:
+        return _TMR_DETECTOR.predict_ai_prob(text)
+    if hc3_ok:
+        return _HC3_DETECTOR.predict_ai_prob(text)
+    raise RuntimeError("No ONNX AI detector available")
 
 
 def _compute_stylometry(text: str, sentences: list[dict[str, Any]]) -> dict[str, float]:
@@ -246,30 +274,69 @@ def analyze_ai_writing(text: str) -> dict[str, Any]:
             "sentences": [],
         }
 
-    model_ready = _DETECTOR.ensure_loaded()
-    sentence_neural_scores: list[list[float]] = [[] for _ in sentences]
+    tmr_ready = _TMR_DETECTOR.ensure_loaded()
+    hc3_ready = _HC3_DETECTOR.ensure_loaded()
+    sent_tmr_scores: list[list[float]] = [[] for _ in sentences]
+    sent_hc3_scores: list[list[float]] = [[] for _ in sentences]
 
-    if model_ready:
+    if tmr_ready or hc3_ready:
         windows = _build_windows(sentences, max_words=140)
         for idxs in windows:
             win_text = " ".join(sentences[k]["text"] for k in idxs)
-            try:
-                prob = _DETECTOR.predict_ai_prob(win_text)
-            except Exception:
-                model_ready = False
-                break
-            for k in idxs:
-                sentence_neural_scores[k].append(prob)
+            if tmr_ready:
+                try:
+                    tmr_p = _TMR_DETECTOR.predict_ai_prob(win_text)
+                    for k in idxs:
+                        sent_tmr_scores[k].append(tmr_p)
+                except Exception:
+                    tmr_ready = False
+            if hc3_ready:
+                try:
+                    hc3_p = _HC3_DETECTOR.predict_ai_prob(win_text)
+                    for k in idxs:
+                        sent_hc3_scores[k].append(hc3_p)
+                except Exception:
+                    hc3_ready = False
 
-    model_status = "onnx_tmr_loaded" if model_ready else "fallback_stylometry"
+    if tmr_ready and hc3_ready:
+        model_status = "onnx_dual_ensemble"
+        model_name = MODEL_REPO
+    elif tmr_ready:
+        model_status = "onnx_tmr_loaded"
+        model_name = TMR_MODEL_REPO
+    elif hc3_ready:
+        model_status = "onnx_hc3_loaded"
+        model_name = HC3_MODEL_REPO
+    else:
+        model_status = "fallback_stylometry"
+        model_name = "stylometric-fallback"
+
     stylo_sig = metrics["stylometric_ai_signal"]
 
     scored_sentences: list[dict[str, Any]] = []
     ai_word_equiv = 0.0
+    tmr_all: list[float] = []
+    hc3_all: list[float] = []
+
     for idx, sent in enumerate(sentences):
-        if model_ready and sentence_neural_scores[idx]:
-            neural_prob = sum(sentence_neural_scores[idx]) / len(sentence_neural_scores[idx])
-            combined = 0.82 * neural_prob + 0.18 * stylo_sig
+        tmr_vals = sent_tmr_scores[idx]
+        hc3_vals = sent_hc3_scores[idx]
+        tmr_p = (sum(tmr_vals) / len(tmr_vals)) if tmr_vals else None
+        hc3_p = (sum(hc3_vals) / len(hc3_vals)) if hc3_vals else None
+
+        if tmr_p is not None and hc3_p is not None:
+            neural_prob = 0.65 * tmr_p + 0.35 * hc3_p
+            combined = 0.58 * tmr_p + 0.30 * hc3_p + 0.12 * stylo_sig
+            tmr_all.append(tmr_p)
+            hc3_all.append(hc3_p)
+        elif tmr_p is not None:
+            neural_prob = tmr_p
+            combined = 0.82 * tmr_p + 0.18 * stylo_sig
+            tmr_all.append(tmr_p)
+        elif hc3_p is not None:
+            neural_prob = hc3_p
+            combined = 0.82 * hc3_p + 0.18 * stylo_sig
+            hc3_all.append(hc3_p)
         else:
             neural_prob = stylo_sig
             combined = stylo_sig
@@ -295,13 +362,16 @@ def analyze_ai_writing(text: str) -> dict[str, Any]:
             }
         )
 
+    metrics["tmr_avg"] = round(sum(tmr_all) / len(tmr_all), 3) if tmr_all else None
+    metrics["hc3_avg"] = round(sum(hc3_all) / len(hc3_all), 3) if hc3_all else None
+
     sent_word_sum = max(sum(s["word_count"] for s in sentences), 1)
     overall_score = round((ai_word_equiv / sent_word_sum) * 100.0, 1)
 
     return {
         "overall_score": min(100.0, overall_score),
         "model_status": model_status,
-        "model_name": MODEL_REPO if model_ready else "stylometric-fallback",
+        "model_name": model_name,
         "low_word_count_warning": total_words < 150,
         "integrity_flags": integrity_flags,
         "metrics": metrics,

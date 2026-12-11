@@ -117,9 +117,15 @@ class OpenTurnitinTests(unittest.TestCase):
             "that researchers and policymakers must collaboratively address in the coming decades."
         )
         ai_res = analyze_ai_writing(ai_like)
-        self.assertEqual(ai_res["model_status"], "onnx_tmr_loaded")
+        self.assertIn(ai_res["model_status"], {"onnx_dual_ensemble", "onnx_tmr_loaded"})
+        self.assertIn("tmr_avg", ai_res["metrics"])
+        self.assertIn("hc3_avg", ai_res["metrics"])
         self.assertGreaterEqual(ai_res["overall_score"], 0.0)
         self.assertTrue(ai_res["sentences"])
+        print(
+            f"\n[Dual-ONNX] status={ai_res['model_status']} score={ai_res['overall_score']}% "
+            f"tmr={ai_res['metrics']['tmr_avg']} hc3={ai_res['metrics']['hc3_avg']}"
+        )
 
     def test_fastapi_endpoints(self) -> None:
         client = TestClient(app)
