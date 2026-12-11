@@ -42,29 +42,29 @@
       const data = await res.json();
       $("repo-badge").textContent = data.repo_count ?? 0;
       $("health-pill").textContent = data.ai_model_loaded
-        ? "Engine Ready · ONNX TMR Active"
-        : "Engine Ready · ONNX Lazy-Load";
+        ? "Motor Hazır · ONNX TMR Aktif"
+        : "Motor Hazır · ONNX Beklemede";
     } catch {
-      $("health-pill").textContent = "Backend Offline";
+      $("health-pill").textContent = "Sunucu Çevrimdışı";
     }
   }
 
-  function updateWordCount() {
-    const txt = $("text-input").value.trim();
+  function updateWordCount(inputId, labelId) {
+    const txt = $(inputId).value.trim();
     const count = txt ? txt.split(/\s+/).length : 0;
-    $("live-word-count").textContent = `${count} words`;
+    $(labelId).textContent = `${count} kelime`;
   }
 
   function setSelectedFile(file) {
     state.selectedFile = file || null;
     if (file) {
-      $("dropzone-label").textContent = `Selected: ${file.name} (${Math.round(file.size / 1024)} KB)`;
+      $("dropzone-label").textContent = `Seçildi: ${file.name} (${Math.round(file.size / 1024)} KB)`;
       $("clear-file-btn").classList.remove("hidden");
       if (!$("doc-title").value.trim()) {
         $("doc-title").value = file.name.replace(/\.[^.]+$/, "");
       }
     } else {
-      $("dropzone-label").textContent = "Drop file here or click to browse (.pdf, .docx, .txt, .md)";
+      $("dropzone-label").textContent = "Dosyayı buraya sürükleyin veya seçin (.pdf, .docx, .txt, .md)";
       $("clear-file-btn").classList.add("hidden");
       $("file-input").value = "";
     }
@@ -73,14 +73,14 @@
   async function runAnalysis() {
     const textVal = $("text-input").value.trim();
     if (!state.selectedFile && textVal.length < 20) {
-      showScanStatus("Provide a file or paste at least 20 characters of text.", true);
+      showStatus("scan-status", "Lütfen bir dosya seçin veya en az 20 karakter metin yapıştırın.", true);
       return;
     }
 
     const btn = $("analyze-btn");
     btn.disabled = true;
-    btn.textContent = "Scanning Sources & Running AI Model...";
-    showScanStatus("Querying repository, academic APIs, web search, and ONNX AI classifier...", false);
+    btn.textContent = "Kaynaklar Taranıyor & AI Modeli Çalışıyor...";
+    showStatus("scan-status", "Yerel havuz, akademik indeksler, web araması ve ONNX AI dedektörü çalıştırılıyor...", false);
 
     const form = new FormData();
     if (state.selectedFile) form.append("file", state.selectedFile);
@@ -98,23 +98,21 @@
     try {
       const res = await fetch("/api/analyze", { method: "POST", body: form });
       const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || "Analysis failed.");
-      }
+      if (!res.ok) throw new Error(data.detail || "Analiz başarısız.");
       $("scan-status").classList.add("hidden");
       renderReport(data);
       refreshHealth();
       switchView("report");
     } catch (err) {
-      showScanStatus(err.message || "Request failed.", true);
+      showStatus("scan-status", err.message || "İstek başarısız.", true);
     } finally {
       btn.disabled = false;
-      btn.textContent = "Run Similarity & AI Scan";
+      btn.textContent = "Benzerlik & AI Taraması Başlat";
     }
   }
 
-  function showScanStatus(msg, isError) {
-    const el = $("scan-status");
+  function showStatus(elId, msg, isError) {
+    const el = $(elId);
     el.textContent = msg;
     el.classList.remove("hidden", "error");
     if (isError) el.classList.add("error");
@@ -124,24 +122,40 @@
     state.currentReport = report;
     state.focusedSourceId = null;
     $("nav-report-btn").disabled = false;
-    $("rep-title").textContent = report.title || "Untitled Report";
-    $("rep-meta").textContent = `${report.word_count} words · ${report.created_at}`;
+    $("rep-title").textContent = report.title || "Başlıksız Rapor";
+    $("rep-meta").textContent = `${report.word_count} kelime · ${report.created_at}`;
 
     const sim = report.similarity;
     const ai = report.ai_detection;
 
-    $("sim-score-val").textContent = `${sim.overall_score}%`;
-    $("sim-words-sub").textContent = `${sim.matched_words} / ${sim.eligible_words} eligible words`;
-    $("ai-score-val").textContent = `${ai.overall_score}%`;
-    $("ai-status-sub").textContent = ai.model_status === "onnx_tmr_loaded" ? "ONNX TMR + Stylometry" : "Stylometric Fallback";
+    const simPct = Math.min(100, Math.max(0, Number(sim.overall_score) || 0));
+    const aiPct = Math.min(100, Math.max(0, Number(ai.overall_score) || 0));
+
+    $("sim-score-val").textContent = `%${simPct}`;
+    $("sim-bar-fill").style.width = `${simPct}%`;
+    $("sim-words-sub").textContent = `${sim.matched_words} / ${sim.eligible_words} kelime eşleşti`;
+    $("sim-queries-sub").textContent = sim.candidates_checked !== undefined
+      ? `${sim.queries_run || 0} sorgu · ${sim.candidates_checked} aday kaynak tarandı`
+      : "";
+
+    $("ai-score-val").textContent = `%${aiPct}`;
+    $("ai-bar-fill").style.width = `${aiPct}%`;
+    $("ai-status-sub").textContent = ai.model_status === "onnx_tmr_loaded" ? "ONNX TMR + Stilometri" : "Stilometrik Yedek";
+
+    const simLevel = simPct < 15 ? "Düşük" : simPct < 35 ? "Orta" : "Yüksek";
+    const aiLevel = aiPct < 20 ? "Ağırlıklı İnsan" : aiPct < 50 ? "Karma" : "Yüksek AI Sinyali";
+    $("score-explain-box").innerHTML = `
+      <strong>0–100% Ölçek Özeti:</strong> Benzerlik <strong>%${simPct} (${simLevel})</strong>
+      — ${sim.eligible_words} kelimeden ${sim.matched_words} tanesi dış kaynaklarla eşleşti.
+      AI Yazım <strong>%${aiPct} (${aiLevel})</strong>.
+    `;
 
     $("low-wc-warn").classList.toggle("hidden", !ai.low_word_count_warning);
 
-    $("bd-internet").textContent = `${sim.breakdown.internet_pct}%`;
-    $("bd-pubs").textContent = `${sim.breakdown.publications_pct}%`;
-    $("bd-repo").textContent = `${sim.breakdown.repository_pct}%`;
+    $("bd-internet").textContent = `%${sim.breakdown.internet_pct}`;
+    $("bd-pubs").textContent = `%${sim.breakdown.publications_pct}`;
+    $("bd-repo").textContent = `%${sim.breakdown.repository_pct}`;
 
-    // Integrity flags
     const banner = $("integrity-banner");
     if (ai.integrity_flags && ai.integrity_flags.length > 0) {
       banner.innerHTML = ai.integrity_flags.map((f) => escapeHtml(f.message)).join("<br/>");
@@ -158,7 +172,7 @@
   function renderSourcesList(sources) {
     const box = $("sources-list");
     if (!sources.length) {
-      box.innerHTML = '<div class="card muted">No matching sources found above threshold.</div>';
+      box.innerHTML = '<div class="card muted">Eşik değerin üzerinde eşleşen kaynak bulunamadı.</div>';
       return;
     }
     box.innerHTML = sources
@@ -172,10 +186,10 @@
               <span class="source-num" style="background:${s.color}">${s.index}</span>
               <div>
                 <div class="source-title">${escapeHtml(s.title)}</div>
-                <div class="source-meta">${escapeHtml(s.category)} · ${s.matched_words} words · ${urlLine}</div>
+                <div class="source-meta">${escapeHtml(s.category)} · ${s.matched_words} kelime · ${urlLine}</div>
               </div>
             </div>
-            <div class="source-pct" style="color:${s.color}">${s.match_pct}%</div>
+            <div class="source-pct" style="color:${s.color}">%${s.match_pct}</div>
           </div>
         `;
       })
@@ -184,8 +198,7 @@
     box.querySelectorAll(".source-item").forEach((el) => {
       el.addEventListener("click", (e) => {
         if (e.target.tagName === "A") return;
-        const sid = el.getAttribute("data-source-id");
-        focusSource(sid);
+        focusSource(el.getAttribute("data-source-id"));
       });
     });
   }
@@ -202,14 +215,14 @@
     const flaggedCount = (ai.sentences || []).filter((s) => s.label === "ai").length;
     const mixedCount = (ai.sentences || []).filter((s) => s.label === "mixed").length;
     $("ai-metrics-box").innerHTML = `
-      <div class="metric-row"><span>Detector Model</span><strong>${escapeHtml(ai.model_name || "")}</strong></div>
-      <div class="metric-row"><span>Mode</span><strong>${escapeHtml(ai.model_status || "")}</strong></div>
-      <div class="metric-row"><span>Flagged AI Sentences</span><strong>${flaggedCount}</strong></div>
-      <div class="metric-row"><span>Mixed / Uncertain Sentences</span><strong>${mixedCount}</strong></div>
-      <div class="metric-row"><span>Sentence Burstiness (CV)</span><strong>${m.burstiness ?? 0}</strong></div>
-      <div class="metric-row"><span>Type-Token Ratio (TTR)</span><strong>${m.ttr ?? 0}</strong></div>
-      <div class="metric-row"><span>Hapax Legomena Ratio</span><strong>${m.hapax_ratio ?? 0}</strong></div>
-      <div class="metric-row"><span>3-Gram Repetition</span><strong>${m.trigram_repetition ?? 0}</strong></div>
+      <div class="metric-row"><span>Dedektör Modeli</span><strong>${escapeHtml(ai.model_name || "")}</strong></div>
+      <div class="metric-row"><span>Çalışma Modu</span><strong>${escapeHtml(ai.model_status || "")}</strong></div>
+      <div class="metric-row"><span>AI İşaretli Cümle</span><strong>${flaggedCount}</strong></div>
+      <div class="metric-row"><span>Şüpheli / Karışık Cümle</span><strong>${mixedCount}</strong></div>
+      <div class="metric-row"><span>Cümle Ritim Değişkenliği (Burstiness)</span><strong>${m.burstiness ?? 0}</strong></div>
+      <div class="metric-row"><span>Kelime Çeşitliliği (TTR)</span><strong>${m.ttr ?? 0}</strong></div>
+      <div class="metric-row"><span>Tekil Kelime Oranı (Hapax)</span><strong>${m.hapax_ratio ?? 0}</strong></div>
+      <div class="metric-row"><span>3-Gram Tekrar Oranı</span><strong>${m.trigram_repetition ?? 0}</strong></div>
     `;
   }
 
@@ -257,7 +270,7 @@
       if (isExcl) classes.push("hl-excluded");
       if (aiHit) {
         classes.push(aiHit.label === "ai" ? "hl-ai" : "hl-mixed");
-        attrs.push(`title="AI Prob: ${Math.round(aiHit.ai_prob * 100)}% (${aiHit.label})"`);
+        attrs.push(`title="AI Olasılığı: %${Math.round(aiHit.ai_prob * 100)} (${aiHit.label})"`);
       }
 
       let badgeHtml = "";
@@ -284,10 +297,56 @@
     const canvas = $("document-canvas");
     canvas.innerHTML = htmlOut;
     canvas.querySelectorAll(".hl-sim").forEach((el) => {
-      el.addEventListener("click", () => {
-        focusSource(el.getAttribute("data-source-id"));
-      });
+      el.addEventListener("click", () => focusSource(el.getAttribute("data-source-id")));
     });
+  }
+
+  async function runHumanizer() {
+    const raw = $("hum-input").value.trim();
+    if (raw.length < 20) {
+      showStatus("hum-status", "Lütfen en az 20 karakter metin girin.", true);
+      return;
+    }
+    const btn = $("hum-run-btn");
+    btn.disabled = true;
+    btn.textContent = "Doğallaştırılıyor & AI Ölçülüyor...";
+    showStatus("hum-status", "Metin yeniden yapılandırılıyor ve ONNX modeli ile tekrar ölçülüyor...", false);
+
+    try {
+      const res = await fetch("/api/humanize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          text: raw,
+          strength: $("hum-strength").value,
+          base_url: $("hum-base-url").value.trim(),
+          api_key: $("hum-api-key").value.trim(),
+          model: $("hum-model").value.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Doğallaştırma başarısız.");
+
+      $("hum-output").value = data.humanized_text || "";
+      $("hum-before-val").textContent = `%${data.before_ai_score}`;
+      $("hum-after-val").textContent = `%${data.after_ai_score}`;
+      $("hum-delta-val").textContent = `${data.delta > 0 ? "+" : ""}${data.delta}%`;
+      $("hum-mode-val").textContent = data.mode_used === "llm"
+        ? "Harici LLM"
+        : `Çevrimdışı (${data.changes_made} düzenleme)`;
+      $("hum-score-strip").classList.remove("hidden");
+
+      if (data.llm_error) {
+        showStatus("hum-status", `Harici LLM hatası (${data.llm_error}); çevrimdışı motor kullanıldı.`, true);
+      } else {
+        $("hum-status").classList.add("hidden");
+      }
+    } catch (err) {
+      showStatus("hum-status", err.message || "Hata oluştu.", true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Metni Doğallaştır & AI Testi Yap";
+    }
   }
 
   async function loadRepository() {
@@ -296,7 +355,7 @@
     $("repo-badge").textContent = docs.length;
     const list = $("repo-list");
     if (!docs.length) {
-      list.innerHTML = '<div class="muted">No reference documents indexed yet.</div>';
+      list.innerHTML = '<div class="muted">Henüz indekslenmiş referans belge yok.</div>';
       return;
     }
     list.innerHTML = docs
@@ -305,9 +364,9 @@
       <div class="repo-row">
         <div>
           <strong>${escapeHtml(d.title)}</strong>
-          <div class="muted">${d.word_count} words · ${escapeHtml(d.created_at)}</div>
+          <div class="muted">${d.word_count} kelime · ${escapeHtml(d.created_at)}</div>
         </div>
-        <button class="btn-danger" data-del-id="${d.id}">Delete</button>
+        <button class="btn-danger" data-del-id="${d.id}">Sil</button>
       </div>`
       )
       .join("");
@@ -327,7 +386,7 @@
     const txt = $("repo-text").value.trim();
     const title = $("repo-title").value.trim();
     if (!file && txt.length < 20) {
-      $("repo-msg").textContent = "Provide a file or at least 20 characters of text.";
+      $("repo-msg").textContent = "Bir dosya seçin veya en az 20 karakter metin girin.";
       return;
     }
     const form = new FormData();
@@ -338,13 +397,13 @@
     const res = await fetch("/api/repository", { method: "POST", body: form });
     const data = await res.json();
     if (!res.ok) {
-      $("repo-msg").textContent = data.detail || "Failed to index document.";
+      $("repo-msg").textContent = data.detail || "Belge eklenemedi.";
       return;
     }
     $("repo-title").value = "";
     $("repo-file").value = "";
     $("repo-text").value = "";
-    $("repo-msg").textContent = `Indexed "${data.title}" (${data.fingerprint_count} Winnowing fingerprints).`;
+    $("repo-msg").textContent = `"${data.title}" eklendi (${data.fingerprint_count} Winnowing parmak izi).`;
     loadRepository();
     refreshHealth();
   }
@@ -354,7 +413,7 @@
     const items = await res.json();
     const box = $("history-list");
     if (!items.length) {
-      box.innerHTML = '<div class="muted">No scans recorded yet.</div>';
+      box.innerHTML = '<div class="muted">Henüz tarama kaydı yok.</div>';
       return;
     }
     box.innerHTML = items
@@ -363,12 +422,12 @@
       <div class="history-row">
         <div>
           <strong>${escapeHtml(r.title)}</strong>
-          <div class="muted">${r.word_count} words · ${escapeHtml(r.created_at)}</div>
+          <div class="muted">${r.word_count} kelime · ${escapeHtml(r.created_at)}</div>
         </div>
         <div style="display:flex;gap:12px;align-items:center">
-          <span style="color:var(--sim);font-weight:700">${r.similarity_score}% Sim</span>
-          <span style="color:var(--ai);font-weight:700">${r.ai_score}% AI</span>
-          <button class="btn-secondary" data-open-report="${escapeHtml(r.id)}">Open</button>
+          <span style="color:var(--sim);font-weight:700">%${r.similarity_score} Benzerlik</span>
+          <span style="color:var(--ai);font-weight:700">%${r.ai_score} AI</span>
+          <button class="btn-secondary" data-open-report="${escapeHtml(r.id)}">Aç</button>
         </div>
       </div>`
       )
@@ -390,7 +449,8 @@
       btn.addEventListener("click", () => switchView(btn.getAttribute("data-view")));
     });
 
-    $("text-input").addEventListener("input", updateWordCount);
+    $("text-input").addEventListener("input", () => updateWordCount("text-input", "live-word-count"));
+    $("hum-input").addEventListener("input", () => updateWordCount("hum-input", "hum-in-wc"));
 
     const dz = $("dropzone");
     dz.addEventListener("click", (e) => {
@@ -402,9 +462,7 @@
     dz.addEventListener("drop", (e) => {
       e.preventDefault();
       dz.classList.remove("dragover");
-      if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-        setSelectedFile(e.dataTransfer.files[0]);
-      }
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) setSelectedFile(e.dataTransfer.files[0]);
     });
     $("file-input").addEventListener("change", (e) => {
       if (e.target.files && e.target.files[0]) setSelectedFile(e.target.files[0]);
@@ -417,6 +475,40 @@
     $("analyze-btn").addEventListener("click", runAnalysis);
     $("repo-add-btn").addEventListener("click", addRepoDoc);
     $("print-btn").addEventListener("click", () => window.print());
+    $("hum-run-btn").addEventListener("click", runHumanizer);
+
+    $("send-to-humanize-btn").addEventListener("click", () => {
+      if (!state.currentReport) return;
+      const rep = state.currentReport;
+      const fullText = rep.text || "";
+      const aiSents = (rep.ai_detection?.sentences || []).filter((s) => s.label !== "human");
+      if (fullText.length <= 8000 || !aiSents.length) {
+        $("hum-input").value = fullText;
+      } else {
+        $("hum-input").value = aiSents
+          .map((s) => fullText.slice(s.start, s.end))
+          .join("\n\n");
+      }
+      updateWordCount("hum-input", "hum-in-wc");
+      switchView("humanize");
+    });
+
+    $("hum-copy-btn").addEventListener("click", async () => {
+      const out = $("hum-output").value;
+      if (!out) return;
+      await navigator.clipboard.writeText(out);
+      $("hum-copy-btn").textContent = "Kopyalandı";
+      setTimeout(() => { $("hum-copy-btn").textContent = "Kopyala"; }, 1500);
+    });
+
+    $("hum-rescan-btn").addEventListener("click", () => {
+      const out = $("hum-output").value.trim();
+      if (!out) return;
+      $("text-input").value = out;
+      setSelectedFile(null);
+      updateWordCount("text-input", "live-word-count");
+      switchView("scan");
+    });
 
     document.querySelectorAll(".seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {

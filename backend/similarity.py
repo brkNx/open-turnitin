@@ -230,8 +230,46 @@ async def _fetch_wikipedia(
         except Exception:
             return
 
-    tasks = [_search_lang(wlang, q) for wlang in langs for q in phrases[:3]]
+    tasks = [_search_lang(wlang, q) for wlang in langs for q in phrases[:6]]
     await asyncio.gather(*tasks)
+    return sources
+
+
+async def _fetch_semanticscholar(client: httpx.AsyncClient, phrases: list[str]) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    async def _query_one(q: str) -> None:
+        try:
+            r = await client.get(
+                "https://api.semanticscholar.org/graph/v1/paper/search",
+                params={"query": q, "limit": 3, "fields": "paperId,title,abstract,url"},
+            )
+            if r.status_code != 200:
+                return
+            for paper in r.json().get("data", []):
+                pid = paper.get("paperId") or paper.get("title")
+                if not pid or pid in seen_ids:
+                    continue
+                title = (paper.get("title") or "").strip()
+                abstract = (paper.get("abstract") or "").strip()
+                combined = f"{title}. {abstract}".strip()
+                if len(combined.split()) < 8:
+                    continue
+                seen_ids.add(pid)
+                sources.append(
+                    {
+                        "source_id": f"pub_s2_{len(sources)}",
+                        "title": title or "Semantic Scholar Paper",
+                        "url": paper.get("url") or f"https://www.semanticscholar.org/paper/{pid}",
+                        "category": "publications",
+                        "text": combined,
+                    }
+                )
+        except Exception:
+            return
+
+    await asyncio.gather(*[_query_one(q) for q in phrases[:4]])
     return sources
 
 
@@ -294,7 +332,28 @@ async def _fetch_web_ddg(client: httpx.AsyncClient, phrases: list[str]) -> list[
         except Exception:
             return
 
-    await asyncio.gather(*[_query_one(q) for q in phrases[:4]])
+    await asyncio.gather(*[_query_one(q) for q in phrases[:6]])
+
+    # Fetch full prose for top web hits (up to 6 unique URLs) instead of relying solely on snippets
+    async def _enrich_page(src: dict[str, Any]) -> None:
+        try:
+            r = await client.get(src["url"], timeout=4.0)
+            if r.status_code != 200:
+                return
+            ctype = (r.headers.get("content-type") or "").lower()
+            if "html" not in ctype and "text" not in ctype:
+                return
+            raw_html = r.text[:150000]
+            raw_html = re.sub(r"(?is)<(script|style|noscript)[^>]*>.*?</\1>", " ", raw_html)
+            stripped = html.unescape(_HTML_TAG_RE.sub(" ", raw_html))
+            stripped = re.sub(r"\s+", " ", stripped).strip()[:25000]
+            if len(stripped.split()) > len(src["text"].split()):
+                src["text"] = f"{src['title']}. {stripped}"
+        except Exception:
+            return
+
+    if sources:
+        await asyncio.gather(*[_enrich_page(s) for s in sources[:6]])
     return sources
 
 
@@ -400,7 +459,7 @@ def _align_candidate_spans(
                 if not sset:
                     continue
                 overlap = len(doc_set & sset) / max(len(doc_set), 1)
-                if overlap < 0.45:
+                if overlap < 0.42:
                     continue
                 ratio = difflib.SequenceMatcher(
                     None,
@@ -410,7 +469,7 @@ def _align_candidate_spans(
                 if ratio > best_ratio:
                     best_ratio = ratio
 
-            if best_ratio >= 0.65:
+            if best_ratio >= 0.58:
                 s_tok = sent_tok_indices[0]
                 e_tok = sent_tok_indices[-1] + 1
                 spans.append(
@@ -472,21 +531,34 @@ async def analyze_similarity(
                 }
             )
 
-    # Tier 2 & 3: Academic & Web APIs concurrently
-    phrases = _sample_query_phrases(doc_sentences, exclusions, max_queries=8, phrase_len=8)
+    # Tier 2 & 3: Academic & Web APIs concurrently (scale query count for long documents)
+    dynamic_max_queries = min(24, max(8, len(doc_words) // 450))
+    phrases = _sample_query_phrases(
+        doc_sentences,
+        exclusions,
+        max_queries=dynamic_max_queries,
+        phrase_len=8,
+    )
     if phrases and (check_academic or check_web):
         headers = {
             "User-Agent": "OpenTurnitin/1.0 (+https://github.com/brkNx/open-turnitin)",
         }
+        sem = asyncio.Semaphore(6)
+
+        async def _guarded(coro: Any) -> Any:
+            async with sem:
+                return await coro
+
         async with httpx.AsyncClient(timeout=8.0, follow_redirects=True, headers=headers) as client:
             tasks = []
             if check_academic:
                 wiki_lang = _detect_wiki_lang(text)
-                tasks.append(_fetch_openalex(client, phrases))
-                tasks.append(_fetch_wikipedia(client, phrases, wiki_lang))
-                tasks.append(_fetch_crossref(client, phrases))
+                tasks.append(_guarded(_fetch_openalex(client, phrases)))
+                tasks.append(_guarded(_fetch_wikipedia(client, phrases, wiki_lang)))
+                tasks.append(_guarded(_fetch_crossref(client, phrases)))
+                tasks.append(_guarded(_fetch_semanticscholar(client, phrases)))
             if check_web:
-                tasks.append(_fetch_web_ddg(client, phrases))
+                tasks.append(_guarded(_fetch_web_ddg(client, phrases)))
             batches = await asyncio.gather(*tasks, return_exceptions=True)
             for batch in batches:
                 if isinstance(batch, list):
@@ -626,6 +698,8 @@ async def analyze_similarity(
         "overall_score": min(100.0, overall_score),
         "matched_words": len(token_owner),
         "eligible_words": len(eligible_tokens),
+        "queries_run": len(phrases),
+        "candidates_checked": len(candidate_sources),
         "breakdown": breakdown,
         "sources": ranked_sources,
         "highlights": highlights,

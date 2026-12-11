@@ -12,6 +12,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from backend.ai_detector import analyze_ai_writing, scan_integrity_flags
+from backend.humanizer import humanize_text
 from backend.main import app
 from backend.parser import compute_exclusion_ranges, extract_text
 from backend.similarity import analyze_similarity
@@ -152,6 +153,31 @@ class OpenTurnitinTests(unittest.TestCase):
 
         rep = client.get(f"/api/reports/{payload['id']}")
         self.assertEqual(rep.status_code, 200)
+
+    def test_humanizer_local_and_api(self) -> None:
+        sample = (
+            "Moreover, artificial intelligence plays a crucial role in modern healthcare systems; "
+            "it enables clinicians to utilize comprehensive diagnostic models. Furthermore, "
+            "in today's rapidly evolving landscape, organizations leverage numerous automated tools "
+            "to enhance patient outcomes. Consequently, it is important to note that ethical oversight remains pivotal."
+        )
+        res = asyncio.run(humanize_text(sample, strength="strong"))
+        self.assertEqual(res["mode_used"], "local")
+        self.assertGreater(res["changes_made"], 0)
+        self.assertIn("humanized_text", res)
+        self.assertNotIn("Moreover,", res["humanized_text"])
+        self.assertIn("before_ai_score", res)
+        self.assertIn("after_ai_score", res)
+
+        client = TestClient(app)
+        api_res = client.post(
+            "/api/humanize",
+            json={"text": sample, "strength": "balanced"},
+        )
+        self.assertEqual(api_res.status_code, 200)
+        body = api_res.json()
+        self.assertEqual(body["mode_used"], "local")
+        self.assertGreater(body["changes_made"], 0)
 
 
 if __name__ == "__main__":

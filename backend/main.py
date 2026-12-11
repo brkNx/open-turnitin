@@ -8,11 +8,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.ai_detector import analyze_ai_writing, is_ai_model_loaded
+from backend.humanizer import humanize_text
 from backend.parser import compute_exclusion_ranges, extract_text, tokenize_with_offsets
 from backend.similarity import analyze_similarity
 from backend.storage import (
@@ -178,3 +179,33 @@ def remove_repository_doc(doc_id: int) -> dict[str, object]:
     if not delete_document(doc_id):
         raise HTTPException(status_code=404, detail="Document not found.")
     return {"deleted": True, "id": doc_id}
+
+
+@app.post("/api/humanize")
+async def humanize_endpoint(request: Request) -> dict[str, object]:
+    ctype = (request.headers.get("content-type") or "").lower()
+    if "application/json" in ctype:
+        data = await request.json()
+    else:
+        form = await request.form()
+        data = dict(form)
+
+    text = str(data.get("text") or "").strip()
+    if len(text) < 20:
+        raise HTTPException(
+            status_code=400,
+            detail="Doğallaştırmak için en az 20 karakter metin girin.",
+        )
+
+    strength = str(data.get("strength") or "balanced")
+    api_key = str(data.get("api_key") or "").strip() or None
+    base_url = str(data.get("base_url") or "").strip() or None
+    model = str(data.get("model") or "").strip() or None
+
+    return await humanize_text(
+        text=text,
+        strength=strength,
+        api_key=api_key,
+        base_url=base_url,
+        model=model,
+    )
