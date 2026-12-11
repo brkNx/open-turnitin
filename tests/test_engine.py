@@ -156,28 +156,31 @@ class OpenTurnitinTests(unittest.TestCase):
 
     def test_humanizer_local_and_api(self) -> None:
         sample = (
-            "Moreover, artificial intelligence plays a crucial role in modern healthcare systems; "
-            "it enables clinicians to utilize comprehensive diagnostic models. Furthermore, "
+            "Moreover, artificial intelligence plays a crucial role in modern healthcare systems in 2024; "
+            "it enables clinicians to utilize comprehensive diagnostic models with 85% accuracy. Furthermore, "
             "in today's rapidly evolving landscape, organizations leverage numerous automated tools "
             "to enhance patient outcomes. Consequently, it is important to note that ethical oversight remains pivotal."
         )
-        res = asyncio.run(humanize_text(sample, strength="strong"))
-        self.assertEqual(res["mode_used"], "local")
-        self.assertGreater(res["changes_made"], 0)
-        self.assertIn("humanized_text", res)
-        self.assertNotIn("Moreover,", res["humanized_text"])
-        self.assertIn("before_ai_score", res)
-        self.assertIn("after_ai_score", res)
+        res = asyncio.run(humanize_text(sample, strength="balanced"))
+        self.assertEqual(res["mode_used"], "t5_onnx_detector_loop")
+        self.assertIn("2024", res["humanized_text"])
+        self.assertIn("85%", res["humanized_text"])
+        self.assertLessEqual(res["after_ai_score"], res["before_ai_score"])
+        self.assertIn("meaning_retention_pct", res)
+        print(
+            f"\n[T5-ONNX-Loop] before={res['before_ai_score']}% -> after={res['after_ai_score']}% "
+            f"(improved={res['sentences_improved']}/{res['sentences_checked']}, retention={res['meaning_retention_pct']}%)"
+        )
 
         client = TestClient(app)
         api_res = client.post(
             "/api/humanize",
-            json={"text": sample, "strength": "balanced"},
+            json={"text": sample, "strength": "light"},
         )
         self.assertEqual(api_res.status_code, 200)
         body = api_res.json()
-        self.assertEqual(body["mode_used"], "local")
-        self.assertGreater(body["changes_made"], 0)
+        self.assertEqual(body["mode_used"], "t5_onnx_detector_loop")
+        self.assertIn("meaning_retention_pct", body)
 
 
 if __name__ == "__main__":

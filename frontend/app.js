@@ -331,9 +331,15 @@
       $("hum-before-val").textContent = `%${data.before_ai_score}`;
       $("hum-after-val").textContent = `%${data.after_ai_score}`;
       $("hum-delta-val").textContent = `${data.delta > 0 ? "+" : ""}${data.delta}%`;
-      $("hum-mode-val").textContent = data.mode_used === "llm"
-        ? "Harici LLM"
-        : `Çevrimdışı (${data.changes_made} düzenleme)`;
+      $("hum-retention-val").textContent = `%${data.meaning_retention_pct ?? 100}`;
+      $("hum-sents-val").textContent = `${data.sentences_improved ?? 0} / ${data.sentences_checked ?? 0}`;
+      if (data.mode_used === "llm") {
+        $("hum-mode-val").textContent = "Harici LLM";
+      } else if (data.mode_used === "t5_onnx_detector_loop") {
+        $("hum-mode-val").textContent = `T5 ONNX + Döngü (${data.changes_made})`;
+      } else {
+        $("hum-mode-val").textContent = `Çevrimdışı (${data.changes_made})`;
+      }
       $("hum-score-strip").classList.remove("hidden");
 
       if (data.llm_error) {

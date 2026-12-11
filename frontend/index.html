@@ -163,7 +163,7 @@
         <div class="humanize-header">
           <div>
             <h2>Metin Doğallaştırıcı (Humanizer)</h2>
-            <p class="muted">AI kalıplarını temizler, cümle uzunluğu ritmini (burstiness) doğal insan yazısına yaklaştırır ve önceki/sonraki AI % skorunu anında ölçer.</p>
+            <p class="muted">T5 Neural Paraphraser (ONNX) + Dedektör Kontrollü Döngü (Anlam, Sayı &amp; Atıf Korumalı): yalnızca AI işaretli cümleleri yeniden yazar ve her adımı ONNX TMR dedektörüyle doğrular.</p>
           </div>
           <div class="humanize-controls">
             <label class="inline-num">
@@ -202,8 +202,16 @@
             <strong id="hum-delta-val">0%</strong>
           </div>
           <div class="hum-badge">
+            <span class="muted">Anlam Koruma</span>
+            <strong id="hum-retention-val">%100</strong>
+          </div>
+          <div class="hum-badge">
+            <span class="muted">İyileştirilen Cümle</span>
+            <strong id="hum-sents-val">0 / 0</strong>
+          </div>
+          <div class="hum-badge">
             <span class="muted">Mod &amp; İşlem</span>
-            <strong id="hum-mode-val">Yerel</strong>
+            <strong id="hum-mode-val">T5 ONNX</strong>
           </div>
         </div>
 

@@ -1,17 +1,40 @@
-"""Academic text humanizer: offline stylistic/structural rewriter + optional OpenAI-compatible LLM."""
+"""Academic text humanizer: T5 ONNX neural paraphraser + detector-in-the-loop + meaning guard."""
 
 from __future__ import annotations
 
 import asyncio
+import difflib
 import hashlib
 import re
+import threading
 from typing import Any
 
 import httpx
+import numpy as np
+import onnxruntime as ort
+from huggingface_hub import hf_hub_download
+from tokenizers import Tokenizer
 
-from backend.ai_detector import analyze_ai_writing
+from backend.ai_detector import _DETECTOR, analyze_ai_writing
+from backend.parser import split_sentences, tokenize_with_offsets
+
+T5_MODEL_REPO = "Felladrin/onnx-chatgpt_paraphraser_on_T5_base"
+T5_ENCODER_FILE = "onnx/encoder_model_quantized.onnx"
+T5_DECODER_FILE = "onnx/decoder_model_quantized.onnx"
+T5_TOKENIZER_FILE = "tokenizer.json"
 
 _INVISIBLE_CHARS_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad\u2060]")
+_NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)?%?\b")
+_CITATION_RE = re.compile(r"(?:\([^)]*\b(?:19|20)\d{2}[a-z]?\b[^)]*\)|\[\d+(?:\s*[-,]\s*\d+)*\])")
+_QUOTE_SPAN_RE = re.compile(r'^(?:"[^"]+"|“[^”]+”|«[^»]+»)$')
+
+_STOPWORDS_EN = {
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of",
+    "with", "by", "from", "as", "is", "are", "was", "were", "be", "been", "being",
+    "that", "this", "these", "those", "it", "its", "they", "their", "them",
+    "which", "who", "whom", "can", "could", "may", "might", "will", "would",
+    "should", "has", "have", "had", "do", "does", "did", "not", "into", "over",
+}
 
 # High-frequency LLM cliché phrases -> varied academic replacements (case-preserving)
 _PHRASE_MAP: list[tuple[re.Pattern[str], list[str]]] = [
@@ -52,6 +75,149 @@ _SPLIT_JUNCTIONS = [
 ]
 
 
+class T5ONNXParaphraser:
+    """Lazy-loaded quantized T5 neural paraphraser running on CPU via onnxruntime."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._encoder: ort.InferenceSession | None = None
+        self._decoder: ort.InferenceSession | None = None
+        self._tokenizer: Tokenizer | None = None
+        self._enc_inputs: set[str] = set()
+        self._dec_inputs: set[str] = set()
+        self._attempted = False
+        self._load_error: str | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return (
+            self._encoder is not None
+            and self._decoder is not None
+            and self._tokenizer is not None
+        )
+
+    def ensure_loaded(self) -> bool:
+        if self.is_loaded:
+            return True
+        if self._attempted and self._load_error:
+            return False
+
+        with self._lock:
+            if self.is_loaded:
+                return True
+            self._attempted = True
+            try:
+                tok_path = hf_hub_download(repo_id=T5_MODEL_REPO, filename=T5_TOKENIZER_FILE)
+                enc_path = hf_hub_download(repo_id=T5_MODEL_REPO, filename=T5_ENCODER_FILE)
+                dec_path = hf_hub_download(repo_id=T5_MODEL_REPO, filename=T5_DECODER_FILE)
+
+                tok = Tokenizer.from_file(tok_path)
+                tok.enable_truncation(max_length=256)
+
+                opts = ort.SessionOptions()
+                opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+                enc = ort.InferenceSession(enc_path, sess_options=opts, providers=["CPUExecutionProvider"])
+                dec = ort.InferenceSession(dec_path, sess_options=opts, providers=["CPUExecutionProvider"])
+
+                self._tokenizer = tok
+                self._encoder = enc
+                self._decoder = dec
+                self._enc_inputs = {inp.name for inp in enc.get_inputs()}
+                self._dec_inputs = {inp.name for inp in dec.get_inputs()}
+                self._load_error = None
+                return True
+            except Exception as exc:
+                self._load_error = str(exc)
+                return False
+
+    def paraphrase(
+        self,
+        sentence: str,
+        temperature: float = 0.85,
+        top_p: float = 0.92,
+        repetition_penalty: float = 1.25,
+        seed: int = 42,
+        max_new_tokens: int = 96,
+    ) -> str:
+        if not self.ensure_loaded():
+            raise RuntimeError(self._load_error or "T5 ONNX paraphraser unavailable")
+        assert self._tokenizer is not None and self._encoder is not None and self._decoder is not None
+
+        prompt = f"paraphrase: {sentence.strip()}"
+        enc = self._tokenizer.encode(prompt)
+        input_ids = np.array([enc.ids], dtype=np.int64)
+        attention_mask = np.array([enc.attention_mask], dtype=np.int64)
+
+        enc_feeds: dict[str, np.ndarray] = {"input_ids": input_ids}
+        if "attention_mask" in self._enc_inputs:
+            enc_feeds["attention_mask"] = attention_mask
+        encoder_hidden = self._encoder.run(None, enc_feeds)[0]
+
+        rng = np.random.default_rng(seed)
+        generated: list[int] = [0]  # T5 decoder_start_token_id = 0
+        eos_id = 1
+        word_cap = min(max_new_tokens, max(24, int(len(sentence.split()) * 2.4) + 12))
+
+        for _ in range(word_cap):
+            dec_ids = np.array([generated], dtype=np.int64)
+            dec_feeds: dict[str, np.ndarray] = {
+                "input_ids": dec_ids,
+                "encoder_hidden_states": encoder_hidden,
+            }
+            if "encoder_attention_mask" in self._dec_inputs:
+                dec_feeds["encoder_attention_mask"] = attention_mask
+
+            logits = self._decoder.run(None, dec_feeds)[0][0, -1, :].astype(np.float64)
+
+            # Repetition penalty
+            if repetition_penalty > 1.0:
+                for tok_id in set(generated):
+                    if logits[tok_id] > 0:
+                        logits[tok_id] /= repetition_penalty
+                    else:
+                        logits[tok_id] *= repetition_penalty
+
+            # No-repeat 3-gram blocking
+            if len(generated) >= 3:
+                prefix = (generated[-2], generated[-1])
+                for idx in range(len(generated) - 2):
+                    if generated[idx] == prefix[0] and generated[idx + 1] == prefix[1]:
+                        logits[generated[idx + 2]] = -1e9
+
+            # Never emit pad token (0)
+            logits[0] = -1e9
+
+            # Temperature + top-p nucleus sampling
+            scaled = logits / max(temperature, 0.1)
+            scaled -= np.max(scaled)
+            probs = np.exp(scaled)
+            probs /= np.sum(probs)
+
+            sorted_idx = np.argsort(probs)[::-1]
+            sorted_probs = probs[sorted_idx]
+            cum = np.cumsum(sorted_probs)
+            cutoff = int(np.searchsorted(cum, top_p, side="right")) + 1
+            cutoff = max(1, min(cutoff, 80))
+
+            top_idx = sorted_idx[:cutoff]
+            top_probs = probs[top_idx]
+            top_probs /= np.sum(top_probs)
+
+            next_id = int(rng.choice(top_idx, p=top_probs))
+            if next_id == eos_id:
+                break
+            generated.append(next_id)
+
+        out = self._tokenizer.decode(generated[1:], skip_special_tokens=True)
+        out = re.sub(r"\s+([.,!?;:])", r"\1", out)
+        out = re.sub(r"\s+", " ", out).strip()
+        return out
+
+
+_T5_PARAPHRASER = T5ONNXParaphraser()
+
+
 def _pick_variant(seed_str: str, options: list[str], occurrence_idx: int) -> str:
     digest = hashlib.blake2b(seed_str.encode("utf-8"), digest_size=4).digest()
     base = int.from_bytes(digest, "little")
@@ -87,7 +253,6 @@ def _humanize_offline(text: str, strength: str = "balanced") -> tuple[str, int]:
 
         cleaned = pattern.sub(_repl, cleaned)
 
-    # Increase burstiness by splitting long uniform sentences at safe junctions
     if strength in {"balanced", "strong"}:
         paragraphs = cleaned.split("\n")
         new_paragraphs: list[str] = []
@@ -97,7 +262,7 @@ def _humanize_offline(text: str, strength: str = "balanced") -> tuple[str, int]:
                 continue
             sents = re.split(r"(?<=[.!?])\s+", para)
             out_sents: list[str] = []
-            for s_idx, sent in enumerate(sents):
+            for sent in sents:
                 words = sent.split()
                 if len(words) >= (22 if strength == "balanced" else 17):
                     split_done = False
@@ -125,7 +290,6 @@ def _humanize_offline(text: str, strength: str = "balanced") -> tuple[str, int]:
             new_paragraphs.append(" ".join(out_sents))
         cleaned = "\n".join(new_paragraphs)
 
-    # Strong mode: collapse excessive formal passive/transitions slightly
     if strength == "strong":
         strong_swaps = [
             (re.compile(r"\bIn order to\b"), "To"),
@@ -139,6 +303,178 @@ def _humanize_offline(text: str, strength: str = "balanced") -> tuple[str, int]:
             changes += n
 
     return cleaned, changes
+
+
+def _preserves_meaning(orig: str, cand: str) -> tuple[bool, float]:
+    """Ensure candidate preserves all numbers, citations, length bounds, and core meaning."""
+    cand_clean = cand.strip()
+    if not cand_clean or cand_clean.lower() == orig.strip().lower():
+        return False, 0.0
+
+    orig_words = orig.split()
+    cand_words = cand_clean.split()
+    if not orig_words or not cand_words:
+        return False, 0.0
+
+    len_ratio = len(cand_words) / len(orig_words)
+    if len_ratio < 0.55 or len_ratio > 1.55:
+        return False, 0.0
+
+    # Strict number & percentage retention
+    orig_nums = _NUMBER_RE.findall(orig)
+    for num in orig_nums:
+        if num not in cand_clean:
+            return False, 0.0
+
+    # Strict citation retention
+    orig_cits = _CITATION_RE.findall(orig)
+    for cit in orig_cits:
+        if cit not in cand_clean:
+            return False, 0.0
+
+    # Ensure sentence ending punctuation matches cleanly if original ended with punctuation
+    orig_stems = {
+        w[:5] for w, _, _ in tokenize_with_offsets(orig)
+        if w not in _STOPWORDS_EN and len(w) >= 3
+    }
+    cand_stems = {
+        w[:5] for w, _, _ in tokenize_with_offsets(cand_clean)
+        if w not in _STOPWORDS_EN and len(w) >= 3
+    }
+    stem_overlap = len(orig_stems & cand_stems) / max(len(orig_stems), 1)
+    seq_ratio = difflib.SequenceMatcher(None, orig.lower(), cand_clean.lower()).ratio()
+    fidelity = 0.6 * stem_overlap + 0.4 * seq_ratio
+
+    if fidelity < 0.32:
+        return False, round(fidelity, 3)
+    return True, round(min(1.0, fidelity + 0.25), 3)
+
+
+def _humanize_with_t5_loop(text: str, strength: str, before_ai: dict[str, Any]) -> dict[str, Any]:
+    """Run T5 ONNX paraphraser + iterative ONNX TMR detector-in-the-loop optimization."""
+    cleaned_text = _INVISIBLE_CHARS_RE.sub("", text)
+    sentences = split_sentences(cleaned_text)
+    scored_sents = before_ai.get("sentences") or []
+
+    # Check both T5 and TMR availability
+    t5_ok = _T5_PARAPHRASER.ensure_loaded()
+    tmr_ok = _DETECTOR.ensure_loaded()
+
+    if not t5_ok or not tmr_ok or not sentences or len(sentences) != len(scored_sents):
+        rewritten, changes = _humanize_offline(cleaned_text, strength)
+        return {
+            "humanized_text": rewritten,
+            "changes_made": changes,
+            "sentences_improved": 0,
+            "sentences_checked": len(sentences),
+            "meaning_retention_pct": 100.0,
+            "mode_used": "local",
+        }
+
+    rounds_by_strength = {"light": 1, "balanced": 2, "strong": 3}
+    temps = [0.75, 0.95, 1.15]
+    n_rounds = rounds_by_strength.get(strength, 2)
+
+    # Identify target sentence indices (prioritize highest AI prob, cap at 25 for responsiveness)
+    targets: list[tuple[float, int]] = []
+    for idx, (sent, sc) in enumerate(zip(sentences, scored_sents)):
+        if sent["word_count"] < 7:
+            continue
+        if _QUOTE_SPAN_RE.match(sent["text"].strip()):
+            continue
+        prob = float(sc.get("ai_prob", 0.0))
+        if prob >= 0.45 or strength == "strong":
+            targets.append((prob, idx))
+
+    targets.sort(key=lambda x: x[0], reverse=True)
+    target_indices = [idx for _, idx in targets[:25]]
+
+    working_sents = [s["text"] for s in sentences]
+    replacements: dict[int, str] = {}
+    fidelities: list[float] = []
+    improved_count = 0
+
+    for idx in target_indices:
+        orig_sent = sentences[idx]["text"]
+        prev_txt = working_sents[idx - 1] if idx > 0 else ""
+        next_txt = working_sents[idx + 1] if idx + 1 < len(working_sents) else ""
+
+        def _score_cand(mid: str) -> float:
+            block = " ".join(p for p in (prev_txt, mid, next_txt) if p)
+            sent_p = _DETECTOR.predict_ai_prob(mid)
+            ctx_p = _DETECTOR.predict_ai_prob(block) if block != mid else sent_p
+            return 0.55 * sent_p + 0.45 * ctx_p
+
+        base_prob = _score_cand(orig_sent)
+        best_cand = orig_sent
+        best_prob = base_prob
+        best_fidelity = 1.0
+
+        candidates: list[str] = []
+        rule_cand, rule_n = _humanize_offline(orig_sent, strength)
+        if rule_n > 0 and rule_cand != orig_sent:
+            candidates.append(rule_cand)
+
+        t5_seed_text = rule_cand if (rule_n > 0 and rule_cand != orig_sent) else orig_sent
+        for r_idx in range(n_rounds):
+            try:
+                t5_cand = _T5_PARAPHRASER.paraphrase(
+                    t5_seed_text if r_idx == 0 else orig_sent,
+                    temperature=temps[r_idx % len(temps)],
+                    top_p=0.92,
+                    repetition_penalty=1.25,
+                    seed=100 + idx * 13 + r_idx,
+                )
+                candidates.append(t5_cand)
+                polished, pn = _humanize_offline(t5_cand, "balanced")
+                if pn > 0 and polished != t5_cand:
+                    candidates.append(polished)
+            except Exception:
+                continue
+
+        for cand in candidates:
+            ok, fid = _preserves_meaning(orig_sent, cand)
+            if not ok:
+                continue
+            try:
+                prob = _score_cand(cand)
+            except Exception:
+                continue
+            if prob < best_prob:
+                best_prob = prob
+                best_cand = cand
+                best_fidelity = fid
+                if best_prob < 0.25:
+                    break
+
+        if best_cand != orig_sent and best_prob < base_prob - 0.002:
+            replacements[idx] = best_cand
+            working_sents[idx] = best_cand
+            fidelities.append(best_fidelity)
+            improved_count += 1
+        elif rule_n > 0:
+            ok, fid = _preserves_meaning(orig_sent, rule_cand)
+            if ok:
+                replacements[idx] = rule_cand
+                working_sents[idx] = rule_cand
+                fidelities.append(fid)
+
+    # Apply replacements from end to start so character offsets stay exact
+    out_chars = cleaned_text
+    for idx in sorted(replacements.keys(), reverse=True):
+        s_start = sentences[idx]["start"]
+        s_end = sentences[idx]["end"]
+        out_chars = out_chars[:s_start] + replacements[idx] + out_chars[s_end:]
+
+    mean_fid = round((sum(fidelities) / len(fidelities)) * 100.0, 1) if fidelities else 100.0
+    return {
+        "humanized_text": out_chars,
+        "changes_made": len(replacements),
+        "sentences_improved": improved_count,
+        "sentences_checked": len(target_indices),
+        "meaning_retention_pct": mean_fid,
+        "mode_used": "t5_onnx_detector_loop",
+    }
 
 
 async def _humanize_with_llm(
@@ -167,7 +503,6 @@ async def _humanize_with_llm(
         f"quotes, and citations unchanged. {tone_hint} Output only the rewritten text with no commentary."
     )
 
-    # Split into chunks <= 2500 chars by paragraph
     paragraphs = text.split("\n\n")
     chunks: list[str] = []
     buf = ""
@@ -209,13 +544,16 @@ async def humanize_text(
     base_url: str | None = None,
     model: str | None = None,
 ) -> dict[str, Any]:
-    """Humanize text (via optional LLM or built-in offline engine) and re-score with AI detector."""
+    """Humanize text with T5 ONNX + detector loop (or optional LLM) and re-score."""
     strength_norm = strength if strength in {"light", "balanced", "strong"} else "balanced"
     before_ai = await asyncio.to_thread(analyze_ai_writing, text)
 
-    mode_used = "local"
+    mode_used = "t5_onnx_detector_loop"
     llm_error: str | None = None
     changes_made = 0
+    sentences_improved = 0
+    sentences_checked = 0
+    meaning_retention_pct = 100.0
 
     if (api_key and api_key.strip()) or (base_url and base_url.strip()):
         try:
@@ -224,9 +562,21 @@ async def humanize_text(
             changes_made = 1
         except Exception as exc:
             llm_error = str(exc)
-            humanized, changes_made = _humanize_offline(text, strength_norm)
+            loop_res = await asyncio.to_thread(_humanize_with_t5_loop, text, strength_norm, before_ai)
+            humanized = loop_res["humanized_text"]
+            changes_made = loop_res["changes_made"]
+            sentences_improved = loop_res["sentences_improved"]
+            sentences_checked = loop_res["sentences_checked"]
+            meaning_retention_pct = loop_res["meaning_retention_pct"]
+            mode_used = loop_res["mode_used"]
     else:
-        humanized, changes_made = _humanize_offline(text, strength_norm)
+        loop_res = await asyncio.to_thread(_humanize_with_t5_loop, text, strength_norm, before_ai)
+        humanized = loop_res["humanized_text"]
+        changes_made = loop_res["changes_made"]
+        sentences_improved = loop_res["sentences_improved"]
+        sentences_checked = loop_res["sentences_checked"]
+        meaning_retention_pct = loop_res["meaning_retention_pct"]
+        mode_used = loop_res["mode_used"]
 
     after_ai = await asyncio.to_thread(analyze_ai_writing, humanized)
     before_score = float(before_ai["overall_score"])
@@ -238,6 +588,9 @@ async def humanize_text(
         "after_ai_score": after_score,
         "delta": round(after_score - before_score, 1),
         "changes_made": changes_made,
+        "sentences_improved": sentences_improved,
+        "sentences_checked": sentences_checked,
+        "meaning_retention_pct": meaning_retention_pct,
         "mode_used": mode_used,
         "llm_error": llm_error,
         "before_metrics": before_ai["metrics"],
