@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open-Turnitin — Similarity & AI Writing Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">OT</span>
+      <div>
+        <div class="brand-title">Open-Turnitin</div>
+        <div class="brand-sub">Similarity &amp; AI Writing Integrity Studio</div>
+      </div>
+    </div>
+    <nav class="nav-tabs" role="tablist">
+      <button class="nav-btn active" data-view="scan">New Scan</button>
+      <button class="nav-btn" data-view="report" id="nav-report-btn" disabled>Report Viewer</button>
+      <button class="nav-btn" data-view="repository">Repository <span id="repo-badge" class="badge">0</span></button>
+      <button class="nav-btn" data-view="history">History</button>
+    </nav>
+    <div class="status-pill" id="health-pill">Checking engine...</div>
+  </header>
+
+  <main class="container">
+    <!-- NEW SCAN VIEW -->
+    <section id="view-scan" class="view active">
+      <div class="scan-grid">
+        <div class="card">
+          <h2>Submit Document or Text</h2>
+          <p class="muted">Upload a PDF, DOCX, TXT, or Markdown file, or paste text directly below.</p>
+
+          <label class="field-label" for="doc-title">Document Title</label>
+          <input id="doc-title" type="text" class="input" placeholder="e.g., CS401 Final Essay" />
+
+          <div id="dropzone" class="dropzone" tabindex="0">
+            <input id="file-input" type="file" accept=".pdf,.docx,.txt,.md" hidden />
+            <div class="dropzone-title" id="dropzone-label">Drop file here or click to browse (.pdf, .docx, .txt, .md)</div>
+            <button type="button" id="clear-file-btn" class="btn-link hidden">Clear selected file</button>
+          </div>
+
+          <div class="textarea-head">
+            <label class="field-label" for="text-input">Or Paste Text</label>
+            <span id="live-word-count" class="muted">0 words</span>
+          </div>
+          <textarea id="text-input" class="textarea" rows="12" placeholder="Paste essay, paper, or article text here (minimum 20 characters; 150+ words recommended for AI detection)..."></textarea>
+        </div>
+
+        <div class="card settings-card">
+          <h3>Scan Settings &amp; Filters</h3>
+          <div class="option-group">
+            <div class="option-title">Search Repositories</div>
+            <label class="check"><input type="checkbox" id="opt-web" checked /> Live Internet Search (DuckDuckGo)</label>
+            <label class="check"><input type="checkbox" id="opt-academic" checked /> Academic Publications (OpenAlex, CrossRef, Wikipedia)</label>
+            <label class="check"><input type="checkbox" id="opt-repo" checked /> Local Document Repository (Winnowing)</label>
+          </div>
+
+          <div class="option-group">
+            <div class="option-title">Turnitin Exclusion Filters</div>
+            <label class="check"><input type="checkbox" id="opt-quotes" /> Exclude quoted text ("...")</label>
+            <label class="check"><input type="checkbox" id="opt-bib" /> Exclude Bibliography / References</label>
+            <label class="check"><input type="checkbox" id="opt-small" checked /> Exclude small matches (&lt; min words)</label>
+            <div class="inline-num">
+              <label for="opt-min-words">Min match words:</label>
+              <input id="opt-min-words" type="number" min="4" max="50" value="8" class="input small-num" />
+            </div>
+          </div>
+
+          <div class="option-group">
+            <div class="option-title">Storage</div>
+            <label class="check"><input type="checkbox" id="opt-save-repo" /> Index submission into Local Repository after scan</label>
+          </div>
+
+          <button id="analyze-btn" class="btn-primary full-width">Run Similarity &amp; AI Scan</button>
+          <div id="scan-status" class="scan-status hidden"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- REPORT VIEWER -->
+    <section id="view-report" class="view">
+      <div class="report-toolbar no-print">
+        <div>
+          <h2 id="rep-title">Report</h2>
+          <div class="muted" id="rep-meta">0 words</div>
+        </div>
+        <div class="toolbar-actions">
+          <div class="segmented" role="group" aria-label="Highlight Layers">
+            <button class="seg-btn active" data-layer="both">Both Layers</button>
+            <button class="seg-btn" data-layer="similarity">Similarity Only</button>
+            <button class="seg-btn" data-layer="ai">AI Writing Only</button>
+          </div>
+          <button id="print-btn" class="btn-secondary">Print / Save PDF</button>
+        </div>
+      </div>
+
+      <div id="integrity-banner" class="alert-banner hidden"></div>
+
+      <div class="studio-layout">
+        <!-- Left Document Canvas -->
+        <div class="paper-card">
+          <div class="layer-legend">
+            <span><i class="swatch sim-swatch"></i> Numbered badges [1] = Source Similarity</span>
+            <span><i class="swatch ai-swatch"></i> Violet highlight = High AI Probability</span>
+            <span><i class="swatch mix-swatch"></i> Amber underline = Mixed / Uncertain</span>
+          </div>
+          <div id="document-canvas" class="document-canvas"></div>
+        </div>
+
+        <!-- Right Feedback Studio Sidebar -->
+        <aside class="sidebar-panel">
+          <div class="score-cards">
+            <div class="score-card sim-card">
+              <div class="score-label">SIMILARITY INDEX</div>
+              <div class="score-value" id="sim-score-val">0%</div>
+              <div class="score-sub" id="sim-words-sub">0 matched words</div>
+            </div>
+            <div class="score-card ai-card">
+              <div class="score-label">AI WRITING</div>
+              <div class="score-value" id="ai-score-val">0%</div>
+              <div class="score-sub" id="ai-status-sub">ONNX TMR</div>
+            </div>
+          </div>
+
+          <div id="low-wc-warn" class="warn-chip hidden">
+            Under 150 words — AI detection confidence is reduced on short texts.
+          </div>
+
+          <div class="card breakdown-card">
+            <div class="breakdown-row"><span>Internet</span><strong id="bd-internet">0%</strong></div>
+            <div class="breakdown-row"><span>Publications</span><strong id="bd-pubs">0%</strong></div>
+            <div class="breakdown-row"><span>Local Repository</span><strong id="bd-repo">0%</strong></div>
+          </div>
+
+          <div class="side-tabs no-print">
+            <button class="side-tab active" data-sidetab="sources">Match Overview</button>
+            <button class="side-tab" data-sidetab="ai">AI Analysis</button>
+          </div>
+
+          <div id="panel-sources" class="side-panel active">
+            <div id="sources-list" class="sources-list"></div>
+          </div>
+
+          <div id="panel-ai" class="side-panel">
+            <div id="ai-metrics-box" class="ai-metrics-box"></div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- LOCAL REPOSITORY VIEW -->
+    <section id="view-repository" class="view">
+      <div class="repo-grid">
+        <div class="card">
+          <h3>Add Reference Document to Local Repository</h3>
+          <p class="muted">Indexed documents are fingerprinted with Winnowing (k=5, w=4) for instant student-paper / internal plagiarism matching.</p>
+          <label class="field-label" for="repo-title">Reference Title</label>
+          <input id="repo-title" type="text" class="input" placeholder="e.g., 2025 Sample Thesis" />
+          <label class="field-label" for="repo-file">Upload File (optional)</label>
+          <input id="repo-file" type="file" accept=".pdf,.docx,.txt,.md" class="input" />
+          <label class="field-label" for="repo-text">Or Paste Reference Text</label>
+          <textarea id="repo-text" class="textarea" rows="7" placeholder="Paste reference document text..."></textarea>
+          <button id="repo-add-btn" class="btn-primary">Index into Repository</button>
+          <div id="repo-msg" class="muted"></div>
+        </div>
+        <div class="card">
+          <h3>Indexed Documents</h3>
+          <div id="repo-list" class="list-stack"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- HISTORY VIEW -->
+    <section id="view-history" class="view">
+      <div class="card">
+        <h3>Scan History</h3>
+        <div id="history-list" class="list-stack"></div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
